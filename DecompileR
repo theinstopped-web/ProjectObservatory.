@@ -8,6 +8,7 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
 local AnimationClipProvider = game:GetService("AnimationClipProvider")
 local KeyframeSequenceProvider = game:GetService("KeyframeSequenceProvider")
 
@@ -44,9 +45,13 @@ local State = {
     Scanning = false,
     ScanComplete = false,
     ScanMode = "None",
+    ScanPhase = "Idle",
     ScanToken = 0,
     ScanProgress = 0,
     ScanTotal = 0,
+    AnimationProcessed = 0,
+    AnimationTotal = 0,
+    CompletionNotified = false,
     DataRevision = 0,
     SelectedTab = "Dashboard",
     SelectedRecord = nil,
@@ -73,6 +78,8 @@ local State = {
 local ACCESS_KEY = "R/SCRIPTS2026"
 local GET_KEY_LINK = "https://direct-link.net/3535552/Beq3v5uY3e6O"
 local PAGE_SIZE = 80
+local LIVE_REFRESH_BATCH = 120
+local showNotification
 
 local AssetProperties = {
     Animation = { "AnimationId" },
@@ -339,10 +346,12 @@ local function inspectAnimation(animation)
     State.Animations[id] = result
     State.AnimationQueued[id] = true
     State.AnimationQueueTail += 1
+    State.AnimationTotal += 1
     State.AnimationQueue[State.AnimationQueueTail] = {
         AnimationId = animation.AnimationId,
         Id = id,
         Result = result,
+        Token = State.ScanToken,
     }
 end
 
@@ -357,8 +366,17 @@ local function processAnimation(item)
         )
     end
     if not ok or not clip then
+        if item.Token ~= State.ScanToken then
+            return
+        end
         result.Error = tostring(clip)
         State.AnimationQueued[item.Id] = nil
+        State.AnimationProcessed += 1
+        State.AnimationDirty = true
+        return
+    end
+    if item.Token ~= State.ScanToken then
+        clip:Destroy()
         return
     end
 
@@ -390,6 +408,7 @@ local function processAnimation(item)
     end
     clip:Destroy()
     State.AnimationQueued[item.Id] = nil
+    State.AnimationProcessed += 1
     State.AnimationDirty = true
 end
 
@@ -493,7 +512,11 @@ local function rescan(mode)
     State.Scanning = true
     State.ScanComplete = false
     State.ScanMode = mode
+    State.ScanPhase = "Discovering"
     State.ScanProgress = 0
+    State.AnimationProcessed = 0
+    State.AnimationTotal = 0
+    State.CompletionNotified = false
     table.clear(State.Records)
     table.clear(State.Filtered)
     table.clear(State.MapParts)
@@ -507,16 +530,32 @@ local function rescan(mode)
     State.SelectedRecord = nil
     State.DataRevision += 1
 
-    local descendants = game:GetDescendants()
-    State.ScanTotal = #descendants
     task.spawn(function()
+        local descendants = game:GetDescendants()
+        local candidates = {}
+        State.ScanTotal = #descendants
         for index, instance in ipairs(descendants) do
             if not State.Running or token ~= State.ScanToken then
                 return
             end
             if includedInMode(instance, mode) then
-                recordInstance(instance)
+                table.insert(candidates, instance)
             end
+            State.ScanProgress = index
+            if index % 1200 == 0 then
+                task.wait()
+            end
+        end
+
+        State.ScanPhase = "Indexing"
+        State.ScanProgress = 0
+        State.ScanTotal = #candidates
+        State.DataRevision += 1
+        for index, instance in ipairs(candidates) do
+            if not State.Running or token ~= State.ScanToken then
+                return
+            end
+            recordInstance(instance)
             if (mode == "Full" or mode == "Assets" or mode == "Animations")
                 and instance:IsA("Animation")
                 and instance.AnimationId ~= ""
@@ -526,7 +565,8 @@ local function rescan(mode)
                 watchAnimator(instance)
             end
             State.ScanProgress = index
-            if index % 800 == 0 then
+            if index % LIVE_REFRESH_BATCH == 0 then
+                State.DataRevision += 1
                 task.wait()
             end
         end
@@ -535,6 +575,7 @@ local function rescan(mode)
         end
         State.Scanning = false
         State.ScanComplete = true
+        State.ScanPhase = State.AnimationProcessed < State.AnimationTotal and "Animations" or "Complete"
         State.DataRevision += 1
     end)
 end
@@ -545,6 +586,7 @@ local function cancelScan()
         State.Scanning = false
         State.ScanComplete = false
         State.ScanMode = "Cancelled"
+        State.ScanPhase = "Cancelled"
         State.DataRevision += 1
     end
 end
@@ -572,6 +614,81 @@ local gui = create("ScreenGui", {
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
 State.Gui = gui
+
+local notificationHost = create("Frame", {
+    Parent = gui,
+    AnchorPoint = Vector2.new(1, 0),
+    Position = UDim2.new(1, -18, 0, 18),
+    Size = UDim2.fromOffset(330, 240),
+    BackgroundTransparency = 1,
+})
+create("UIListLayout", {
+    Parent = notificationHost,
+    FillDirection = Enum.FillDirection.Vertical,
+    HorizontalAlignment = Enum.HorizontalAlignment.Right,
+    Padding = UDim.new(0, 8),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+
+showNotification = function(titleText, bodyText, accent)
+    if not State.Running then
+        return
+    end
+    local toast = create("Frame", {
+        Parent = notificationHost,
+        Size = UDim2.fromOffset(330, 72),
+        BackgroundColor3 = Theme.Header,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    })
+    corner(toast, 5)
+    local toastStroke = stroke(toast, accent or Theme.Accent, 1)
+    create("Frame", {
+        Parent = toast,
+        Size = UDim2.fromOffset(4, 72),
+        BackgroundColor3 = accent or Theme.Accent,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    })
+    local toastTitle = create("TextLabel", {
+        Parent = toast,
+        Position = UDim2.fromOffset(16, 11),
+        Size = UDim2.new(1, -28, 0, 17),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamSemibold,
+        Text = titleText,
+        TextColor3 = Theme.Text,
+        TextTransparency = 1,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local toastBody = create("TextLabel", {
+        Parent = toast,
+        Position = UDim2.fromOffset(16, 32),
+        Size = UDim2.new(1, -28, 0, 28),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = bodyText,
+        TextColor3 = Theme.Muted,
+        TextTransparency = 1,
+        TextWrapped = true,
+        TextSize = 9,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+    })
+    TweenService:Create(toast, TweenInfo.new(0.22), { BackgroundTransparency = 0 }):Play()
+    TweenService:Create(toastStroke, TweenInfo.new(0.22), { Transparency = 0.15 }):Play()
+    TweenService:Create(toastTitle, TweenInfo.new(0.22), { TextTransparency = 0 }):Play()
+    TweenService:Create(toastBody, TweenInfo.new(0.22), { TextTransparency = 0 }):Play()
+    task.delay(4, function()
+        if not toast.Parent then return end
+        TweenService:Create(toast, TweenInfo.new(0.2), { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(toastTitle, TweenInfo.new(0.2), { TextTransparency = 1 }):Play()
+        TweenService:Create(toastBody, TweenInfo.new(0.2), { TextTransparency = 1 }):Play()
+        task.wait(0.22)
+        if toast.Parent then toast:Destroy() end
+    end)
+end
 
 local window = create("Frame", {
     Parent = gui,
@@ -688,8 +805,15 @@ local keyStatus = create("TextLabel", {
 local function tryUnlock()
     if keyInput.Text == ACCESS_KEY then
         State.Authorized = true
+        window.Position = UDim2.fromScale(0.5, 0.53)
         window.Visible = true
         keyGate:Destroy()
+        TweenService:Create(
+            window,
+            TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+            { Position = UDim2.fromScale(0.5, 0.5) }
+        ):Play()
+        showNotification("Access granted", "Choose a scan section when you are ready.", Theme.Accent)
     else
         keyStatus.Text = "Incorrect key"
         keyStatus.TextColor3 = Theme.Danger
@@ -830,6 +954,7 @@ create("UIListLayout", {
 
 local pages = {}
 local navButtons = {}
+local navBadges = {}
 local function makePage(name)
     local page = create("Frame", {
         Parent = pageHost,
@@ -854,6 +979,13 @@ local function selectTab(name)
         button.BackgroundColor3 = active and Theme.Raised or Theme.Header
         button.TextColor3 = active and Theme.Text or Theme.Muted
         button.Indicator.Visible = active
+        if active then
+            TweenService:Create(
+                button.Indicator,
+                TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Size = UDim2.fromOffset(3, 18) }
+            ):Play()
+        end
     end
 end
 
@@ -884,6 +1016,19 @@ for index, name in ipairs(tabs) do
         BorderSizePixel = 0,
         Visible = false,
     })
+    navBadges[name] = create("TextLabel", {
+        Parent = button,
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -8, 0.5, 0),
+        Size = UDim2.fromOffset(48, 20),
+        BackgroundColor3 = Theme.Raised,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamMedium,
+        Text = "0",
+        TextColor3 = Theme.Muted,
+        TextSize = 8,
+    })
+    corner(navBadges[name], 4)
     navButtons[name] = button
     button.MouseButton1Click:Connect(function()
         selectTab(name)
@@ -917,6 +1062,21 @@ local cancelScanButton = create("TextButton", {
 })
 corner(cancelScanButton, 4)
 cancelScanButton.MouseButton1Click:Connect(cancelScan)
+local progressTrack = create("Frame", {
+    Parent = sidebar,
+    Position = UDim2.new(0, 14, 1, -77),
+    Size = UDim2.new(1, -28, 0, 4),
+    BackgroundColor3 = Theme.Raised,
+    BorderSizePixel = 0,
+})
+corner(progressTrack, 2)
+local progressFill = create("Frame", {
+    Parent = progressTrack,
+    Size = UDim2.fromScale(0, 1),
+    BackgroundColor3 = Theme.Accent,
+    BorderSizePixel = 0,
+})
+corner(progressFill, 2)
 
 local function title(parent, text, subtitle)
     create("TextLabel", {
@@ -1020,6 +1180,8 @@ local scanPanel = create("Frame", {
     Size = UDim2.new(1, 0, 0, 104),
     BackgroundTransparency = 1,
 })
+local scanButtons = {}
+local scanButtonLabels = {}
 create("UIGridLayout", {
     Parent = scanPanel,
     CellSize = UDim2.new(1 / 3, -7, 0, 44),
@@ -1047,6 +1209,18 @@ for index, scan in ipairs({
     })
     corner(button, 4)
     stroke(button, Theme.Border, 0.35)
+    scanButtons[scan[2]] = button
+    scanButtonLabels[scan[2]] = scan[1]
+    button.MouseEnter:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.12), {
+            BackgroundColor3 = scan[2] == "Full" and Theme.Accent or Theme.Raised,
+        }):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.12), {
+            BackgroundColor3 = scan[2] == "Full" and Theme.AccentDark or Theme.Panel,
+        }):Play()
+    end)
     button.MouseButton1Click:Connect(function()
         rescan(scan[2])
     end)
@@ -1748,6 +1922,7 @@ local mapScanClock = 0
 local mapScanCursor = 1
 local mapScanList = {}
 local animationRefreshClock = 0
+local lastProgress = -1
 connect(RunService.RenderStepped, function()
     if not State.Running then
         return
@@ -1765,6 +1940,22 @@ connect(RunService.RenderStepped, function()
         animationRefreshClock = os.clock()
         State.DataRevision += 1
     end
+    if State.ScanComplete
+        and not State.CompletionNotified
+        and State.AnimationProcessed >= State.AnimationTotal
+    then
+        State.CompletionNotified = true
+        State.ScanPhase = "Complete"
+        showNotification(
+            State.ScanMode .. " scan complete",
+            string.format(
+                "%d records indexed and %d animations inspected.",
+                State.Stats.Total or 0,
+                State.AnimationProcessed
+            ),
+            Theme.Accent
+        )
+    end
     if os.clock() - mapScanClock >= 0.5 then
         mapScanClock = os.clock()
         if mapScanCursor > #mapScanList then
@@ -1774,7 +1965,7 @@ connect(RunService.RenderStepped, function()
             end
             mapScanCursor = 1
         end
-        for _ = 1, 500 do
+        for _ = 1, 250 do
             local part = mapScanList[mapScanCursor]
             if not part then
                 break
@@ -1794,16 +1985,96 @@ connect(RunService.RenderStepped, function()
     for category, label in pairs(statLabels) do
         label.Text = tostring(State.Stats[category] or 0)
     end
+    local assetCount = (State.Stats.Animations or 0)
+        + (State.Stats.Audio or 0)
+        + (State.Stats.Meshes or 0)
+        + (State.Stats.Textures or 0)
+        + (State.Stats.VFX or 0)
+        + (State.Stats.UI or 0)
+    local badgeCounts = {
+        Dashboard = State.Stats.Total or 0,
+        Explorer = State.Stats.Total or 0,
+        Assets = assetCount,
+        Animations = State.AnimationProcessed < State.AnimationTotal
+            and string.format("%d/%d", State.AnimationProcessed, State.AnimationTotal)
+            or State.AnimationTotal,
+        Map = State.Stats.Map or 0,
+        Remotes = State.Stats.Remotes or 0,
+        Changes = #State.Changes,
+        Export = State.ScanComplete and "READY" or "-",
+    }
+    local modeTab = {
+        Full = "Explorer",
+        Assets = "Assets",
+        Animations = "Animations",
+        Map = "Map",
+        Network = "Remotes",
+    }
+    for name, badge in pairs(navBadges) do
+        local value = badgeCounts[name] or 0
+        if State.Scanning and modeTab[State.ScanMode] == name then
+            value = string.format("%d/%d", State.ScanProgress, State.ScanTotal)
+        end
+        badge.Text = tostring(value)
+        badge.TextColor3 = State.Scanning and modeTab[State.ScanMode] == name
+            and Theme.Accent
+            or Theme.Muted
+    end
+    for mode, button in pairs(scanButtons) do
+        if State.Scanning and State.ScanMode == mode then
+            button.Text = string.format(
+                "%s  %d/%d",
+                scanButtonLabels[mode],
+                State.ScanProgress,
+                State.ScanTotal
+            )
+        elseif State.ScanComplete
+            and State.ScanMode == mode
+            and State.AnimationProcessed < State.AnimationTotal
+        then
+            button.Text = string.format(
+                "%s  %d/%d",
+                scanButtonLabels[mode],
+                State.AnimationProcessed,
+                State.AnimationTotal
+            )
+        else
+            button.Text = scanButtonLabels[mode]
+        end
+    end
+    local progress = State.ScanTotal > 0 and State.ScanProgress / State.ScanTotal or 0
+    if State.ScanComplete and State.AnimationTotal > 0 and State.AnimationProcessed < State.AnimationTotal then
+        progress = State.AnimationProcessed / State.AnimationTotal
+    elseif State.ScanComplete then
+        progress = 1
+    end
+    progress = math.clamp(progress, 0, 1)
+    if math.abs(progress - lastProgress) >= 0.001 then
+        lastProgress = progress
+        TweenService:Create(
+            progressFill,
+            TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Size = UDim2.fromScale(progress, 1) }
+        ):Play()
+    end
     scanStatus.Text = State.Scanning
-        and string.format("%s SCAN\n%d / %d", string.upper(State.ScanMode), State.ScanProgress, State.ScanTotal)
+        and string.format(
+            "%s: %s\n%d / %d",
+            string.upper(State.ScanMode),
+            string.upper(State.ScanPhase),
+            State.ScanProgress,
+            State.ScanTotal
+        )
+        or State.ScanComplete and State.AnimationProcessed < State.AnimationTotal
+            and string.format(
+                "ANIMATIONS\n%d / %d",
+                State.AnimationProcessed,
+                State.AnimationTotal
+            )
         or not State.ScanComplete and "IDLE\nChoose a scan section"
         or string.format(
             "INDEX READY\n%d animations / %d changes",
-            (function()
-                local count = 0
-                for _ in pairs(State.Animations) do count += 1 end
-                return count
-            end)(),
+            State.AnimationTotal,
             #State.Changes
         )
     activity.Text = table.concat({
